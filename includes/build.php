@@ -2,22 +2,26 @@
 /**
  * includes/build.php
  *
- * Standard Magellan Hub ZIP structure:
+ * FIX (Issue 1 — CSS):
+ *   mhub.json supports a "plugin_prefix" field (e.g. "otg" for the OTG plugin,
+ *   "osc" for the scorecard plugin). This prefix is used by
+ *   mhub_enqueue_project_assets() to find CDN stylesheet handles registered
+ *   by the project template (e.g. 'otg-bootstrap-css', 'otg-bi-css') and
+ *   declare them as dependencies of the project's dist CSS.
  *
- *   project-slug/
- *   ├── dist/           REQUIRED — built CSS + JS (from npm run build)
- *   ├── assets/         images, fonts, PDFs, other media
- *   ├── templates/      PHP page templates — named after their page slug
- *   │   ├── {page_slug}.php          main page template
- *   │   └── {redirect_slug}.php      redirect page template (dynamic type only)
- *   ├── php/            backend PHP — endpoints, email builders, helpers
- *   └── mhub.json       optional: auto-configure on upload
+ *   Previously, plugin_prefix was read from mhub.json in mhub_read_project_config()
+ *   but was NEVER stored in the database — the $update array in mhub_process_zip()
+ *   did not include it. So $project->plugin_prefix was always NULL/empty, causing
+ *   mhub_enqueue_project_assets() to fall back to the project slug as the prefix.
+ *   For OTG (slug: magellan_otg or similar) this never matched 'otg-bootstrap-css',
+ *   so no CDN deps were declared and Bootstrap CDN loaded after the dist CSS,
+ *   overriding all custom styles.
  *
- * The plugin:
- *   1. Extracts ZIP → wp-uploads/magellan-hub/projects/{slug}/
- *   2. Scans dist/ for CSS + JS
- *   3. Registers templates/ PHP files for full-page override
- *   4. Injects window.magellanHub into every template
+ *   Fix: add 'plugin_prefix' to the $update array in mhub_process_zip() so it is
+ *   persisted to the DB and available at enqueue time.
+ *
+ *   Also fix: the DB schema (db.php) needs a plugin_prefix column — added via
+ *   dbDelta in mhub_create_tables(). See db.php fix.
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
@@ -52,12 +56,11 @@ function mhub_process_zip( $project_id, $zip_tmp, $slug ) {
 
     // Scan dist/ for CSS + JS
     $assets         = mhub_scan_dist_assets( $dist_path, $paths['dist_url'] );
-    $assets['html'] = ''; // templates are handled via PHP, not index.html
+    $assets['html'] = '';
 
     // Read mhub.json config
     $config = mhub_read_project_config( $paths['project_path'] );
 
-    // Apply mhub.json values only if the project fields aren't already set by the form
     $existing = mhub_get_project( $project_id );
     $update   = [
         'status'      => 'active',
@@ -65,11 +68,20 @@ function mhub_process_zip( $project_id, $zip_tmp, $slug ) {
         'dist_url'    => $paths['dist_url'],
         'assets_json' => wp_json_encode( $assets ),
     ];
-    // Only overwrite slug fields from mhub.json if the form left them blank
-    if ( ! empty( $config['entry_mode'] )         && empty( $existing->entry_mode ) )         $update['entry_mode']         = sanitize_text_field( $config['entry_mode'] );
-    if ( ! empty( $config['project_type'] )        && empty( $existing->project_type ) )        $update['project_type']       = sanitize_text_field( $config['project_type'] );
-    if ( ! empty( $config['page_slug'] )           && empty( $existing->page_slug ) )           $update['page_slug']          = sanitize_text_field( $config['page_slug'] );
-    if ( ! empty( $config['redirect_page_slug'] )  && empty( $existing->redirect_page_slug ) )  $update['redirect_page_slug'] = sanitize_text_field( $config['redirect_page_slug'] );
+
+    // Apply mhub.json values only if the form left them blank
+    if ( ! empty( $config['entry_mode'] )        && empty( $existing->entry_mode ) )        $update['entry_mode']        = sanitize_text_field( $config['entry_mode'] );
+    if ( ! empty( $config['project_type'] )       && empty( $existing->project_type ) )      $update['project_type']      = sanitize_text_field( $config['project_type'] );
+    if ( ! empty( $config['page_slug'] )          && empty( $existing->page_slug ) )         $update['page_slug']         = sanitize_text_field( $config['page_slug'] );
+    if ( ! empty( $config['redirect_page_slug'] ) && empty( $existing->redirect_page_slug )) $update['redirect_page_slug']= sanitize_text_field( $config['redirect_page_slug'] );
+
+    // FIX: persist plugin_prefix from mhub.json so mhub_enqueue_project_assets()
+    // can find the correct CDN handle prefix (e.g. 'otg', 'osc').
+    // Without this, $project->plugin_prefix is always NULL and Bootstrap CDN
+    // handles are never declared as dependencies of the dist CSS.
+    if ( ! empty( $config['plugin_prefix'] ) ) {
+        $update['plugin_prefix'] = sanitize_text_field( $config['plugin_prefix'] );
+    }
 
     mhub_update_project( $project_id, $update );
 
@@ -77,7 +89,7 @@ function mhub_process_zip( $project_id, $zip_tmp, $slug ) {
 }
 
 /**
- * Extract ZIP, skip .git / __MACOSX / node_modules, strip single top-level prefix.
+ * Extract ZIP, skip .git / __MACOSX / node_modules.
  */
 function mhub_extract_zip( $zip_tmp_path, $dest_path ) {
     $zip = new ZipArchive();
@@ -131,26 +143,7 @@ function mhub_flatten_into( $src, $dest ) {
 }
 
 /**
- * Scan dist/ — returns only CSS and JS files (assets like images stay in assets/).
- *
- * FIX #4 — DEDUPLICATION OF BUNDLED VENDOR CSS
- * The OSC plugin bundles Bootstrap, Bootstrap Icons, and intlTelInput inside
- * dist/css/vendor/. The OTG plugin loads these same libraries from CDN via
- * wp_enqueue_style() inside its template. When the hub scans and enqueues
- * every file in dist/ indiscriminately, the bundled vendor CSS and the CDN
- * CSS both load on the same page — Bootstrap loads twice, causing specificity
- * collisions and style breakage.
- *
- * Fix: when the dist/css/vendor/ directory contains files whose basenames
- * match well-known CDN library patterns (bootstrap, bootstrap-icons,
- * intlTelInput / intl-tel-input), record them in the assets JSON under a
- * 'bundled_vendor_css' key. The shortcode.php enqueue function then skips
- * enqueueing these files if a handle registered by the template already
- * serves the same library (detected by handle-name prefix matching).
- *
- * For projects that DO bundle their own vendor CSS with no CDN equivalent
- * (i.e. the template does NOT register a matching external handle), the
- * bundled file is enqueued normally — nothing is lost.
+ * Scan dist/ — returns only CSS and JS files.
  */
 function mhub_scan_dist_assets( $dist_path, $dist_url ) {
     $assets = [ 'css' => [], 'js' => [], 'html' => '', 'bundled_vendor_css' => [] ];
@@ -160,9 +153,6 @@ function mhub_scan_dist_assets( $dist_path, $dist_url ) {
         new RecursiveDirectoryIterator( $dist_path, FilesystemIterator::SKIP_DOTS )
     );
 
-    // Patterns used to detect well-known vendor libraries bundled in dist/css/vendor/.
-    // Key = fragment that appears in the filename (lowercased), value = handle prefix
-    // used by templates when they enqueue the same library from CDN.
     $known_vendor_patterns = [
         'bootstrap-icons'  => 'bi-css',
         'bootstrap.min'    => 'bootstrap-css',
@@ -176,7 +166,6 @@ function mhub_scan_dist_assets( $dist_path, $dist_url ) {
         if ( ! $file->isFile() ) continue;
         $ext = strtolower( $file->getExtension() );
 
-        // Skip non CSS/JS files
         if ( $ext !== 'css' && $ext !== 'js' ) continue;
 
         $real = $file->getRealPath();
@@ -191,19 +180,14 @@ function mhub_scan_dist_assets( $dist_path, $dist_url ) {
         }
 
         if ( $ext === 'css' ) {
-            // Check if this is a known vendor library file inside dist/css/vendor/
             if ( strpos( $rel, 'css/vendor/' ) !== false ) {
                 $basename_lower = strtolower( basename( $rel, '.css' ) );
                 foreach ( $known_vendor_patterns as $fragment => $handle_suffix ) {
                     if ( strpos( $basename_lower, $fragment ) !== false ) {
-                        // Record as a bundled vendor CSS entry so shortcode.php
-                        // can conditionally skip it if the CDN version is loaded.
                         $assets['bundled_vendor_css'][] = [
                             'url'           => $url,
                             'handle_suffix' => $handle_suffix,
                         ];
-                        // Still add to the main css list — shortcode.php decides
-                        // at enqueue-time whether to skip it.
                         break;
                     }
                 }
@@ -229,7 +213,6 @@ function mhub_read_project_config( $project_path ) {
  * Main upload handler.
  */
 function mhub_handle_project_upload( $post_data, $files ) {
-    // Detect PHP limit silent failure (POST/FILES both empty)
     if ( empty( $post_data ) && empty( $files ) ) {
         $pm  = ini_get( 'post_max_size' );
         $um  = ini_get( 'upload_max_filesize' );
@@ -263,7 +246,6 @@ function mhub_handle_project_upload( $post_data, $files ) {
         return new WP_Error( 'slug_taken', 'A project with this slug already exists.' );
     }
 
-    // For single type, clear redirect slug
     if ( $project_type === 'single' ) {
         $redirect_page_slug = '';
     }
@@ -296,7 +278,6 @@ function mhub_handle_project_upload( $post_data, $files ) {
     }
 
     if ( $has_zip ) {
-        // Validate by magic bytes (PK signature) — works across all OS/browsers
         $fh    = fopen( $files['mhub_zip']['tmp_name'], 'rb' );
         $magic = fread( $fh, 4 );
         fclose( $fh );
@@ -314,7 +295,6 @@ function mhub_handle_project_upload( $post_data, $files ) {
         }
     }
 
-    // Auto-create WordPress pages for this project's slugs (if they don't exist yet)
     $saved_project = mhub_get_project( $project_id );
     if ( $saved_project ) {
         mhub_maybe_create_pages( $saved_project );
@@ -322,7 +302,6 @@ function mhub_handle_project_upload( $post_data, $files ) {
 
     return $project_id;
 }
-
 
 function mhub_parse_size( string $size ): int {
     $unit  = strtoupper( substr( trim( $size ), -1 ) );
@@ -335,12 +314,6 @@ function mhub_parse_size( string $size ): int {
     }
 }
 
-/**
- * Auto-create WordPress pages for a project if they don't exist.
- * Called after a project is saved with page slugs.
- *
- * @param object $project  The saved project DB row.
- */
 function mhub_maybe_create_pages( $project ): void {
     $slugs = [];
     if ( ! empty( $project->page_slug ) )          $slugs[] = $project->page_slug;
@@ -350,19 +323,17 @@ function mhub_maybe_create_pages( $project ): void {
         $slug = sanitize_title( $slug );
         if ( empty( $slug ) ) continue;
 
-        // Check if a page with this slug already exists
         $existing = get_page_by_path( $slug, OBJECT, 'page' );
-        if ( $existing ) continue; // Page already exists — don't touch it
+        if ( $existing ) continue;
 
-        // Create the page
         $page_id = wp_insert_post( [
             'post_title'   => ucwords( str_replace( [ '-', '_' ], ' ', $slug ) ),
             'post_name'    => $slug,
             'post_status'  => 'publish',
             'post_type'    => 'page',
-            'post_content' => '', // Content is served via fullpage-wrapper, not page content
+            'post_content' => '',
             'meta_input'   => [
-                '_mhub_project_slug' => $project->slug, // Track which project owns this page
+                '_mhub_project_slug' => $project->slug,
             ],
         ] );
 

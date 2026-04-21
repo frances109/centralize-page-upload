@@ -2,14 +2,23 @@
 /**
  * includes/db.php
  *
- * project_type: 'single' | 'dynamic'
- *   single  — one page, no redirect (e.g. Scorecard)
- *   dynamic — has a redirect page after form submit (e.g. Guides → download page)
+ * FIX: Added 'plugin_prefix' column to the projects table.
  *
- * entry_mode: 'shortcode' | 'fullpage'
+ * This column stores the prefix used by a project's PHP plugin when
+ * registering CDN stylesheet handles via wp_enqueue_style() in hub mode
+ * (e.g. 'otg' for outsourcing-technical-guides, 'osc' for outsourcing-scorecard).
  *
- * page_slug        — primary WP page slug (the main/entry page)
- * redirect_page_slug — secondary WP page slug (only for dynamic type)
+ * It is read from mhub.json ("plugin_prefix" key) during ZIP upload
+ * and used by mhub_enqueue_project_assets() in shortcode.php to find
+ * the correct CDN dependency handles (e.g. 'otg-bootstrap-css').
+ *
+ * Without this column, $project->plugin_prefix was always NULL/empty,
+ * causing the hub to fall back to the project slug as the prefix, which
+ * never matched any registered CSS handle — so Bootstrap CDN loaded with
+ * no declared dependency on the dist CSS, overriding all custom styles.
+ *
+ * dbDelta() is safe to run on existing installs: it only ADDS the missing
+ * column without dropping or altering existing data.
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
@@ -32,6 +41,7 @@ function mhub_create_tables() {
         entry_mode         VARCHAR(20)         NOT NULL DEFAULT 'fullpage',
         page_slug          VARCHAR(200)        NOT NULL DEFAULT '',
         redirect_page_slug VARCHAR(200)        NOT NULL DEFAULT '',
+        plugin_prefix      VARCHAR(50)         NOT NULL DEFAULT '',
         created_at         DATETIME            NOT NULL,
         updated_at         DATETIME            NOT NULL,
         PRIMARY KEY (id),
@@ -40,6 +50,9 @@ function mhub_create_tables() {
 
     require_once ABSPATH . 'wp-admin/includes/upgrade.php';
     dbDelta( $sql );
+
+    // Bump the stored DB version so admin/menu.php knows the schema is current.
+    update_option( 'mhub_db_version', '2.1' );
 }
 
 function mhub_get_projects( $args = [] ) {
@@ -78,6 +91,7 @@ function mhub_insert_project( $data ) {
         'entry_mode'         => 'fullpage',
         'page_slug'          => '',
         'redirect_page_slug' => '',
+        'plugin_prefix'      => '',
         'created_at'         => $now,
         'updated_at'         => $now,
     ];

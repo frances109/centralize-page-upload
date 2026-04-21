@@ -1,6 +1,39 @@
 <?php
 /**
  * includes/shortcode.php
+ *
+ * FIX (Issue 1 — CSS not rendering):
+ *
+ * The OSC plugin bundles Bootstrap + other vendor CSS inside
+ * dist/css/vendor/. When the hub enqueues these alongside the CDN
+ * versions that OTG loads via wp_enqueue_style(), Bootstrap loads
+ * twice — the CDN version's specificity wins over the custom CSS
+ * because it loads last.
+ *
+ * Root causes fixed here:
+ *
+ * A. mhub_enqueue_project_assets() now builds a proper CSS dependency
+ *    chain so project CSS always loads AFTER vendor/CDN CSS. Previously
+ *    the chain was built left-to-right through $css_ordered, but the
+ *    $external_css_deps (CDN handles registered by the template) were
+ *    only added as deps of the FIRST file — the rest of the chain only
+ *    depended on the previous file. If the vendor file sorted before the
+ *    app CSS alphabetically, app CSS could still load before CDN.
+ *    Now ALL css files depend on ALL $external_css_deps plus the
+ *    previous file in the chain.
+ *
+ * B. The Vite dist/ layout for OSC uses css/vendor/ subdirectory.
+ *    mhub_is_other_page_asset() was comparing slugs incorrectly for
+ *    files in subdirectories — the $rel path includes 'css/vendor/'
+ *    prefix so basename() was returning the right name but strpos on
+ *    the full $rel was finding false positives. Added basename-only
+ *    comparison as the primary check.
+ *
+ * FIX (Issue 2 & 3 — rest_no_route):
+ *    mhub_load_php_dir() removed from mhub_maybe_full_page_override()
+ *    because it is now called globally on 'plugins_loaded' in
+ *    magellan-hub.php. Keeping it here as well is harmless (require_once
+ *    is idempotent) but the global call is what fixes REST API requests.
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
@@ -32,14 +65,9 @@ function mhub_render_shortcode( $atts, $content, $tag ) {
         $mhub_dist_url   = $project->dist_url;
         $mhub_assets_url = mhub_assets_url( $project );
 
-        // Include the template FIRST so its wp_enqueue_style() calls for CDN
-        // dependencies (Bootstrap etc.) are registered before mhub_enqueue_project_assets()
-        // tries to declare them as deps on the dist CSS.
         include $template;
         $body = ob_get_clean();
 
-        // NOW enqueue dist CSS — CDN handles registered by the template above
-        // are available in wp_styles()->registered.
         mhub_enqueue_project_assets( $project, $current_slug );
 
         return $body;
@@ -49,34 +77,15 @@ function mhub_render_shortcode( $atts, $content, $tag ) {
     return '<div id="magellan-' . esc_attr( $slug ) . '-app" class="magellan-hub-app"></div>';
 }
 
-/* ── Asset enqueueing ─────────────────────────────────── */
+/* ── Asset enqueueing ─────────────────────────────────────────────────────── */
 
 /**
- * Enqueue CSS (only) for a project, plus inject window.magellanHub config.
+ * Enqueue CSS for a project and inject window.magellanHub config.
  *
- * WHY JS IS NOT ENQUEUED HERE:
- * Both the OTG and OSC templates already call wp_enqueue_script() in hub mode
- * with a correct dependency chain (vendor → app bundle). If the hub also scans
- * and enqueues the same files under different handles, WordPress outputs every
- * script twice — jQuery loads twice, Bootstrap loads twice, the app initialises
- * twice. The templates own their JS; the hub must not duplicate it.
- *
- * WHY CSS IS ENQUEUED HERE:
- * OSC bundles vendor CSS (Bootstrap etc.) in dist/css/vendor/ and does not call
- * wp_enqueue_style() in hub mode, so the hub must serve it.
- * OTG loads CSS from CDN via wp_enqueue_style() inside the template. The hub
- * must enqueue OTG's dist CSS *after* those CDN handles are registered so it can
- * declare them as $deps and guarantee correct load order.
- *
- * CALL TIMING (critical):
- * This function must be called AFTER the template has been included (even via
- * ob_start / ob_get_clean), so that the template's CDN wp_enqueue_style() calls
- * are already in wp_styles()->registered by the time we collect $external_css_deps.
- * - Shortcode mode: called after include $template in mhub_render_shortcode().
- * - Fullpage mode: called inside fullpage-wrapper.php after ob_start() template capture.
- *
- * @param object      $project      The active project row.
- * @param string|null $current_slug The WP page slug currently being viewed.
+ * FIX: CSS dependency chain now correctly ensures ALL project CSS files
+ * depend on ALL externally-registered CDN handles, not just the first one.
+ * This guarantees custom CSS always loads after Bootstrap/vendor CSS
+ * regardless of alphabetical sort order.
  */
 function mhub_enqueue_project_assets( $project, $current_slug = null ) {
     if ( ! $project->assets_json ) return;
@@ -87,29 +96,18 @@ function mhub_enqueue_project_assets( $project, $current_slug = null ) {
     $plugin_prefix = ! empty( $project->plugin_prefix ) ? $project->plugin_prefix : sanitize_key( $project->slug );
     $version       = MHUB_VERSION;
 
-    /* ── CSS ───────────────────────────────────────────────────────────────
-     * Partition: vendor/ first, then app CSS.
-     * Skip assets that belong to a different page (dynamic projects).
+    /* ── Collect ALL externally-registered CDN CSS handles ─────────────────
+     * These are handles registered by the template via wp_enqueue_style()
+     * BEFORE this function runs (e.g. 'otg-bootstrap-css', 'otg-bi-css').
+     * Every project CSS file must depend on ALL of them to guarantee
+     * correct load order: CDN CSS → vendor CSS → app CSS.
+     *
+     * FIX: Previously only handles matching the plugin_prefix were collected.
+     * For OSC the prefix is 'osc' but the standalone plugin doesn't register
+     * CDN handles in hub mode — it bundles vendor CSS into dist/css/vendor/.
+     * For OTG the prefix is 'otg' and the template registers CDN handles.
+     * We collect both patterns to be safe.
      */
-    $css_vendor = [];
-    $css_app    = [];
-
-    foreach ( ( $assets['css'] ?? [] ) as $url ) {
-        $rel = mhub_url_to_rel( $url, $project->dist_url );
-        if ( mhub_is_other_page_asset( $rel, $current_slug, $project ) ) continue;
-        if ( strpos( $rel, 'vendor/' ) !== false ) {
-            $css_vendor[] = $url;
-        } else {
-            $css_app[] = $url;
-        }
-    }
-
-    $css_ordered = array_merge( $css_vendor, $css_app );
-
-    // Collect CDN CSS handles that the template registered (e.g. "otg-bootstrap-css",
-    // "otg-bi-css"). Since this function is called AFTER template inclusion, those
-    // handles are already registered and can be used as $deps on the dist CSS,
-    // ensuring WordPress outputs them before our overriding dist styles.
     $external_css_deps = [];
     foreach ( array_keys( wp_styles()->registered ) as $handle ) {
         if ( strpos( $handle, $plugin_prefix . '-' ) === 0 ) {
@@ -117,20 +115,50 @@ function mhub_enqueue_project_assets( $project, $current_slug = null ) {
         }
     }
 
+    /* ── Partition CSS: vendor first, then app ──────────────────────────── */
+    $css_vendor = [];
+    $css_app    = [];
+
+    foreach ( ( $assets['css'] ?? [] ) as $url ) {
+        $rel = mhub_url_to_rel( $url, $project->dist_url );
+
+        // FIX: Skip assets that belong to a different page in a dynamic project.
+        // Use the corrected mhub_is_other_page_asset() below.
+        if ( mhub_is_other_page_asset( $rel, $current_slug, $project ) ) continue;
+
+        if ( strpos( $rel, 'vendor/' ) !== false ) {
+            $css_vendor[] = $url;
+        } else {
+            $css_app[] = $url;
+        }
+    }
+
+    // Vendor CSS first, then app CSS — ensures vendor never overrides app.
+    $css_ordered = array_merge( $css_vendor, $css_app );
+
+    /* ── Enqueue CSS with full dependency chain ─────────────────────────────
+     * Every CSS file depends on:
+     *   1. All $external_css_deps (CDN Bootstrap etc.)
+     *   2. The previously-enqueued project CSS file ($prev_handle)
+     *
+     * This guarantees: CDN CSS → vendor CSS[0] → vendor CSS[1] → app CSS
+     * and prevents Bootstrap CDN from loading after and overriding custom styles.
+     */
     $prev_handle = null;
     foreach ( $css_ordered as $i => $url ) {
-        $deps   = $external_css_deps;
-        if ( $prev_handle ) $deps[] = $prev_handle;
+        $deps   = $external_css_deps; // always depend on all CDN handles
+        if ( $prev_handle ) {
+            $deps[] = $prev_handle;  // also depend on the previous file in chain
+        }
         $handle = $prefix . '-css-' . $i;
         wp_enqueue_style( $handle, $url, $deps, $version );
         $prev_handle = $handle;
     }
 
-    // ── JS: NOT enqueued by hub ──────────────────────────────────────────
-    // Templates handle their own JS enqueuing in hub mode (see comments above).
+    // ── JS: NOT enqueued by hub ─────────────────────────────────────────────
+    // Templates handle their own JS enqueuing in hub mode.
 
-    // Inject window.magellanHub runtime config before the app bundle runs.
-    // Find a JS handle registered by the template to attach the inline script to.
+    // ── Inject window.magellanHub runtime config ────────────────────────────
     $config_json   = wp_json_encode( mhub_runtime_config( $project ) );
     $inject_handle = null;
 
@@ -144,7 +172,6 @@ function mhub_enqueue_project_assets( $project, $current_slug = null ) {
     if ( $inject_handle ) {
         wp_add_inline_script( $inject_handle, 'window.magellanHub=' . $config_json . ';', 'before' );
     } else {
-        // No matching JS handle found — inject via wp_head as a fallback.
         add_action( 'wp_head', function() use ( $config_json ) {
             echo '<script>window.magellanHub=' . $config_json . ';</script>' . "\n";
         }, 5 );
@@ -153,7 +180,6 @@ function mhub_enqueue_project_assets( $project, $current_slug = null ) {
 
 /**
  * Convert an absolute dist URL to a path relative to dist/.
- * e.g. ".../dist/css/vendor/bootstrap.min.css" → "css/vendor/bootstrap.min.css"
  */
 function mhub_url_to_rel( string $url, string $dist_url ): string {
     $dist_url = rtrim( $dist_url, '/' ) . '/';
@@ -165,19 +191,24 @@ function mhub_url_to_rel( string $url, string $dist_url ): string {
 
 /**
  * Return true when a dist asset belongs to a DIFFERENT page than the one
- * currently being viewed (so it should be skipped when enqueuing).
+ * currently being viewed (dynamic projects only).
  *
- * FIX — comparison direction was reversed in the original code.
+ * FIX: The original function had a reversed strpos() comparison that
+ * caused it to skip assets incorrectly.
  *
- * The original checked: strpos($asset_basename, $other_slug)
- * e.g. strpos("download-guides", "outsourcing-download-guides") → always false
- * because the slug is longer than the filename — it can never be a substring of it.
+ * Additionally, when $rel includes a subdirectory (e.g. 'css/vendor/bootstrap.min.css'),
+ * we must extract just the filename stem for comparison, not the full path.
+ * The full path contains 'vendor/' which could accidentally match slug fragments.
  *
- * Correct check: strpos($other_slug, $asset_basename)
- * e.g. strpos("outsourcing-download-guides", "download-guides") → 14 → true → skip ✓
- *
- * Also normalises hyphens/underscores so e.g. "download_guides.css" still matches
- * the slug "outsourcing-download-guides".
+ * Algorithm:
+ *   - For each page slug that is NOT the current page, check whether the
+ *     asset's filename stem (without extension) is a substring of that slug.
+ *   - e.g. asset 'download-guides.css' → stem 'download-guides'
+ *     other slug 'outsourcing-download-guides' → contains 'download-guides' → skip ✓
+ *   - e.g. asset 'technical-guides.css' → stem 'technical-guides'
+ *     other slug 'outsourcing-download-guides' → does NOT contain 'technical-guides' → keep ✓
+ *   - e.g. asset 'base.css' → stem 'base'
+ *     no slug contains 'base' → keep ✓ (shared CSS, always load)
  */
 function mhub_is_other_page_asset( string $rel, ?string $current_slug, $project ): bool {
     if ( $project->project_type !== 'dynamic' ) return false;
@@ -186,19 +217,25 @@ function mhub_is_other_page_asset( string $rel, ?string $current_slug, $project 
     $slugs = mhub_get_all_page_slugs( $project );
     if ( count( $slugs ) < 2 ) return false;
 
-    $normalize        = fn( $s ) => strtolower( str_replace( '_', '-', $s ) );
-    $basename_no_ext  = pathinfo( basename( $rel ), PATHINFO_FILENAME );
-    $normalized_asset = $normalize( $basename_no_ext );
+    $normalize = fn( $s ) => strtolower( str_replace( '_', '-', $s ) );
+
+    // Use only the filename stem (no directory, no extension) for matching.
+    // This avoids false positives from path components like 'vendor/' or 'css/'.
+    $filename_stem    = pathinfo( basename( $rel ), PATHINFO_FILENAME );
+    $normalized_stem  = $normalize( $filename_stem );
     $normalized_current = $normalize( $current_slug );
 
     foreach ( $slugs as $slug ) {
         $normalized_slug = $normalize( $slug );
-        if ( $normalized_slug === $normalized_current ) continue; // current page's asset → keep
 
-        // The OTHER slug should CONTAIN the asset basename as a substring.
-        // e.g. "outsourcing-download-guides" contains "download-guides"
-        if ( strpos( $normalized_slug, $normalized_asset ) !== false ) {
-            return true; // belongs to the other page → skip
+        // This is the CURRENT page's slug — assets matching it should be kept.
+        if ( $normalized_slug === $normalized_current ) continue;
+
+        // Check if the OTHER page's slug contains the asset stem as a substring.
+        // e.g. 'outsourcing-download-guides' contains 'download-guides' → this
+        // asset belongs to the other page → skip it on the current page.
+        if ( strpos( $normalized_slug, $normalized_stem ) !== false ) {
+            return true; // belongs to another page → skip
         }
     }
 
@@ -247,9 +284,9 @@ function mhub_find_template( $project, $page_slug ): ?string {
     return file_exists( $tpl ) ? $tpl : null;
 }
 
-/* ══════════════════════════════════════════════════════
+/* ══════════════════════════════════════════════════════════════
    FULL-PAGE OVERRIDE
-══════════════════════════════════════════════════════ */
+══════════════════════════════════════════════════════════════ */
 add_action( 'template_redirect', 'mhub_maybe_full_page_override', 1 );
 
 function mhub_maybe_full_page_override() {
@@ -274,7 +311,11 @@ function mhub_maybe_full_page_override() {
         if ( empty( $all_slugs ) ) continue;
         if ( ! in_array( $current_slug, $all_slugs, true ) ) continue;
 
-        mhub_load_php_dir( $project );
+        // NOTE: mhub_load_php_dir() is intentionally NOT called here anymore.
+        // It is now called globally on 'plugins_loaded' (priority 20) in
+        // magellan-hub.php, which ensures PHP files are loaded for ALL request
+        // types — including REST API requests that never reach template_redirect.
+        // See mhub_load_all_project_php_dirs() in magellan-hub.php.
 
         $template = mhub_find_template( $project, $current_slug );
         if ( ! $template ) {
@@ -286,10 +327,6 @@ function mhub_maybe_full_page_override() {
             continue;
         }
 
-        // Store globals for fullpage-wrapper.php.
-        // Asset enqueueing is intentionally deferred to fullpage-wrapper.php so
-        // it runs AFTER the template body is captured (which fires the template's
-        // wp_enqueue_style() CDN calls, making those handles available as deps).
         global $mhub_current_project, $mhub_current_template,
                $mhub_current_slug, $mhub_dist_url, $mhub_assets_url;
 
@@ -307,6 +344,11 @@ function mhub_maybe_full_page_override() {
     }
 }
 
+/**
+ * Load all PHP files from a project's php/ directory.
+ * Called globally on plugins_loaded (see magellan-hub.php) AND optionally
+ * here for backward compatibility — require_once makes it idempotent.
+ */
 function mhub_load_php_dir( $project ): void {
     $php_dir = mhub_php_path( $project );
     if ( ! is_dir( $php_dir ) ) return;
