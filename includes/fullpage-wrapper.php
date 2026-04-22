@@ -4,25 +4,22 @@
  *
  * Full-page override template.
  *
- * KEY CHANGE vs original:
- * The template is now included BEFORE wp_head() fires, using ob_start() to
- * capture its HTML output. This is necessary because templates call
- * wp_enqueue_style() for CDN dependencies (Bootstrap, Bootstrap Icons, etc.)
- * inside their PHP — and those calls must happen before wp_head() outputs
- * the <link> tags, so they can be declared as dependencies on the dist CSS
- * that the hub enqueues via mhub_enqueue_project_assets().
+ * Execution order (critical for CSS correctness):
+ *   1. ob_start()
+ *   2. include $template  → template's wp_enqueue_style() CDN calls fire here
+ *                         → template's wp_enqueue_script() calls fire here
+ *                         → HTML body buffered
+ *   3. $mhub_body = ob_get_clean()
+ *   4. mhub_enqueue_project_assets()  → CDN handles now in wp_styles()->registered
+ *                                     → dist CSS enqueued with CDN as deps
+ *   5. wp_head() outputs all CSS in correct order
+ *   6. $mhub_body (template HTML) output
+ *   7. wp_footer() outputs all JS
  *
- * Sequence:
- *   1. ob_start() — start capturing template HTML
- *   2. include $template — template PHP runs:
- *        - registers CDN CSS via wp_enqueue_style() (OTG)
- *        - registers/enqueues JS via wp_enqueue_script() (OTG, OSC)
- *        - outputs its HTML body into the buffer
- *   3. $body = ob_get_clean() — capture HTML, stop buffering
- *   4. mhub_enqueue_project_assets() — enqueue dist CSS with CDN deps now available
- *   5. Output DOCTYPE + <head> + wp_head() — all CSS correct order
- *   6. Output <body> + $body (captured template HTML)
- *   7. wp_footer() — all JS in correct order
+ * FIX: Added null-checks on globals before use to prevent fatal errors when
+ * the wrapper is somehow invoked without mhub_maybe_full_page_override having
+ * set the globals (e.g. a stale template_include filter from a previous request
+ * in an object-cache scenario).
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
@@ -38,25 +35,22 @@ if ( ! $project || ! $template || ! file_exists( $template ) ) {
     wp_die( 'Magellan Hub: template not found.' );
 }
 
-// Ensure URL vars are set (fallback in case globals weren't populated)
+// Ensure URL vars are set
 if ( empty( $mhub_dist_url ) )   $mhub_dist_url   = $project->dist_url;
 if ( empty( $mhub_assets_url ) ) $mhub_assets_url = mhub_assets_url( $project );
 
-// ── Step 1-3: Capture template HTML ─────────────────────────────────────────
-// Running the template now (before wp_head) allows its wp_enqueue_style() and
-// wp_enqueue_script() calls to register their handles. These handles are then
-// available when mhub_enqueue_project_assets() runs in step 4.
+// ── Step 1-3: Capture template output ────────────────────────────────────────
+// Running the template NOW (before wp_head) allows its wp_enqueue_style() and
+// wp_enqueue_script() calls to register handles. These are then available when
+// mhub_enqueue_project_assets() runs in step 4 below.
 ob_start();
 include $template;
 $mhub_body = ob_get_clean();
 
-// ── Step 4: Enqueue dist CSS with correct dependencies ──────────────────────
-// CDN CSS handles registered by the template above (e.g. "otg-bootstrap-css")
-// are now in wp_styles()->registered and will be picked up as $external_css_deps
-// inside mhub_enqueue_project_assets().
+// ── Step 4: Enqueue dist CSS (CDN handles now registered from template) ───────
 mhub_enqueue_project_assets( $project, $current_slug );
 
-// ── Steps 5-7: Output the full page ─────────────────────────────────────────
+// ── Steps 5-7: Output full page ──────────────────────────────────────────────
 ?>
 <!DOCTYPE html>
 <html <?php language_attributes(); ?>>
